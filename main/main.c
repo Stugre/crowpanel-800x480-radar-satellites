@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -115,6 +116,7 @@
 #define SATELLITE_RESPONSE_SIZE (64 * 1024)
 #define AIRCRAFT_RESPONSE_SIZE (96 * 1024)
 #define FLIGHT_INFO_RESPONSE_SIZE (16 * 1024)
+#define STARLINK_TLE_RESPONSE_SIZE (3 * 1024 * 1024)
 #define SETUP_AP_SSID "RadarGlobeSetup"
 #define SETUP_AP_PASSWORD "12345678"
 
@@ -141,6 +143,9 @@
 #define SATELLITE_TASK_STACK 24576
 #define AIRCRAFT_TASK_STACK 12288
 #define FLIGHT_INFO_TASK_STACK 8192
+#define STARLINK_REFRESH_TASK_STACK 12288
+#define STARLINK_REFRESH_INITIAL_DELAY_MS (2 * 60 * 1000)
+#define STARLINK_REFRESH_INTERVAL_MS (6LL * 60LL * 60LL * 1000LL)
 #define ROUTE_NEGATIVE_CACHE_MAX 16
 #define ROUTE_NEGATIVE_CACHE_TTL_US (6LL * 60LL * 60LL * 1000000LL)
 #define RADAR_RADIUS 168
@@ -195,95 +200,72 @@ static const char POSTCODES_IO_CA[] =
     "7uJW\n"
     "-----END CERTIFICATE-----\n";
 
-static const char AIRPLANES_LIVE_CA[] =
+/* N2YO and adsb.lol are validated against the ESP-IDF CA bundle
+   (esp_crt_bundle_attach) instead of a pinned intermediate, since a
+   pinned intermediate breaks whenever the issuing CA rotates. Both hosts'
+   current chains terminate in roots the bundle already trusts.
+
+   flagcdn.com cannot use the bundle: like the old airplanes.live chain, its
+   server sends a legacy cross-signed root (self-signed by the now-dropped
+   "GlobalSign Root CA") instead of the self-signed GTS Root R4 that
+   ESP-IDF's bundle actually carries, so esp_crt_bundle_attach can't build a
+   trust path even though the same key is trusted either way. Pinning GTS
+   Root R4's self-signed cert directly (valid until 2036, identical key to
+   the bundle's copy) verifies the leaf regardless of which chain variant
+   the server happens to send. */
+static const char GTS_ROOT_R4_CA[] =
     "-----BEGIN CERTIFICATE-----\n"
-    "MIICjjCCAjOgAwIBAgIQf/NXaJvCTjAtkOGKQb0OHzAKBggqhkjOPQQDAjBQMSQwIgYDVQQLExtH\n"
-    "bG9iYWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMT\n"
-    "Ckdsb2JhbFNpZ24wHhcNMjMxMjEzMDkwMDAwWhcNMjkwMjIwMTQwMDAwWjA7MQswCQYDVQQGEwJV\n"
-    "UzEeMBwGA1UEChMVR29vZ2xlIFRydXN0IFNlcnZpY2VzMQwwCgYDVQQDEwNXRTEwWTATBgcqhkjO\n"
-    "PQIBBggqhkjOPQMBBwNCAARvzTr+Z1dHTCEDhUDCR127WEcPQMFcF4XGGTfn1XzthkubgdnXGhOl\n"
-    "CgP4mMTG6J7/EFmPLCaY9eYmJbsPAvpWo4IBAjCB/zAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0lBBYw\n"
-    "FAYIKwYBBQUHAwEGCCsGAQUFBwMCMBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYEFJB3kjVn\n"
-    "xP+ozKnme9mAeXvMk/k4MB8GA1UdIwQYMBaAFFSwe61FuOJAf/sKbvu+M8k8o4TVMDYGCCsGAQUF\n"
-    "BwEBBCowKDAmBggrBgEFBQcwAoYaaHR0cDovL2kucGtpLmdvb2cvZ3NyNC5jcnQwLQYDVR0fBCYw\n"
-    "JDAioCCgHoYcaHR0cDovL2MucGtpLmdvb2cvci9nc3I0LmNybDATBgNVHSAEDDAKMAgGBmeBDAEC\n"
-    "ATAKBggqhkjOPQQDAgNJADBGAiEAokJL0LgR6SOLR02WWxccAq3ndXp4EMRveXMUVUxMWSMCIQDs\n"
-    "pFWa3fj7nLgouSdkcPy1SdOR2AGm9OQWs7veyXsBwA==\n"
-    "-----END CERTIFICATE-----\n"
-    "-----BEGIN CERTIFICATE-----\n"
-    "MIIB3DCCAYOgAwIBAgINAgPlfvU/k/2lCSGypjAKBggqhkjOPQQDAjBQMSQwIgYDVQQLExtHbG9i\n"
-    "YWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMTCkds\n"
-    "b2JhbFNpZ24wHhcNMTIxMTEzMDAwMDAwWhcNMzgwMTE5MDMxNDA3WjBQMSQwIgYDVQQLExtHbG9i\n"
-    "YWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMTCkds\n"
-    "b2JhbFNpZ24wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4xnnTj2wlDp8uORkcA6SumuU5BwkW\n"
-    "ymOxuYb4ilfBV85C+nOh92VC/x7BALJucw7/xyHlGKSq2XE/qNS5zowdo0IwQDAOBgNVHQ8BAf8E\n"
-    "BAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUVLB7rUW44kB/+wpu+74zyTyjhNUwCgYI\n"
-    "KoZIzj0EAwIDRwAwRAIgIk90crlgr/HmnKAWBVBfw147bmF0774BxL4YSFlhgjICICadVGNA3jdg\n"
-    "UM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm\n"
+    "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
+    "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
+    "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
+    "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
+    "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
+    "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
+    "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
+    "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
+    "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
+    "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
+    "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
     "-----END CERTIFICATE-----\n";
 
-static const char N2YO_CA[] __attribute__((unused)) =
+/* celestrak.org (used for the on-device Starlink orbital-element refresh)
+   has the same cross-signed-root problem: it sends a legacy cross-signed
+   copy of its own root rather than the self-signed one ESP-IDF's bundle
+   carries, so esp_crt_bundle_attach can't build a trust path. Pinning the
+   self-signed root directly (identical key to the bundle's copy) fixes it
+   the same way as GTS_ROOT_R4_CA above. */
+static const char SECTIGO_SPA_ROOT_R46_CA[] =
     "-----BEGIN CERTIFICATE-----\n"
-    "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\n"
-    "-----END CERTIFICATE-----\n";
-
-static const char N2YO_R13_CA[] =
-    "-----BEGIN CERTIFICATE-----\n"
-    "MIIFBTCCAu2gAwIBAgIQWgDyEtjUtIDzkkFX6imDBTANBgkqhkiG9w0BAQsFADBP\n"
-    "MQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFy\n"
-    "Y2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMTAeFw0yNDAzMTMwMDAwMDBa\n"
-    "Fw0yNzAzMTIyMzU5NTlaMDMxCzAJBgNVBAYTAlVTMRYwFAYDVQQKEw1MZXQncyBF\n"
-    "bmNyeXB0MQwwCgYDVQQDEwNSMTMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK\n"
-    "AoIBAQClZ3CN0FaBZBUXYc25BtStGZCMJlA3mBZjklTb2cyEBZPs0+wIG6BgUUNI\n"
-    "fSvHSJaetC3ancgnO1ehn6vw1g7UDjDKb5ux0daknTI+WE41b0VYaHEX/D7YXYKg\n"
-    "L7JRbLAaXbhZzjVlyIuhrxA3/+OcXcJJFzT/jCuLjfC8cSyTDB0FxLrHzarJXnzR\n"
-    "yQH3nAP2/Apd9Np75tt2QnDr9E0i2gB3b9bJXxf92nUupVcM9upctuBzpWjPoXTi\n"
-    "dYJ+EJ/B9aLrAek4sQpEzNPCifVJNYIKNLMc6YjCR06CDgo28EdPivEpBHXazeGa\n"
-    "XP9enZiVuppD0EqiFwUBBDDTMrOPAgMBAAGjgfgwgfUwDgYDVR0PAQH/BAQDAgGG\n"
-    "MB0GA1UdJQQWMBQGCCsGAQUFBwMCBggrBgEFBQcDATASBgNVHRMBAf8ECDAGAQH/\n"
-    "AgEAMB0GA1UdDgQWBBTnq58PLDOgU9NeT3jIsoQOO9aSMzAfBgNVHSMEGDAWgBR5\n"
-    "tFnme7bl5AFzgAiIyBpY9umbbjAyBggrBgEFBQcBAQQmMCQwIgYIKwYBBQUHMAKG\n"
-    "Fmh0dHA6Ly94MS5pLmxlbmNyLm9yZy8wEwYDVR0gBAwwCjAIBgZngQwBAgEwJwYD\n"
-    "VR0fBCAwHjAcoBqgGIYWaHR0cDovL3gxLmMubGVuY3Iub3JnLzANBgkqhkiG9w0B\n"
-    "AQsFAAOCAgEAUTdYUqEimzW7TbrOypLqCfL7VOwYf/Q79OH5cHLCZeggfQhDconl\n"
-    "k7Kgh8b0vi+/XuWu7CN8n/UPeg1vo3G+taXirrytthQinAHGwc/UdbOygJa9zuBc\n"
-    "VyqoH3CXTXDInT+8a+c3aEVMJ2St+pSn4ed+WkDp8ijsijvEyFwE47hulW0Ltzjg\n"
-    "9fOV5Pmrg/zxWbRuL+k0DBDHEJennCsAen7c35Pmx7jpmJ/HtgRhcnz0yjSBvyIw\n"
-    "6L1QIupkCv2SBODT/xDD3gfQQyKv6roV4G2EhfEyAsWpmojxjCUCGiyg97FvDtm/\n"
-    "NK2LSc9lybKxB73I2+P2G3CaWpvvpAiHCVu30jW8GCxKdfhsXtnIy2imskQqVZ2m\n"
-    "0Pmxobb28Tucr7xBK7CtwvPrb79os7u2XP3O5f9b/H66GNyRrglRXlrYjI1oGYL/\n"
-    "f4I1n/Sgusda6WvA6C190kxjU15Y12mHU4+BxyR9cx2hhGS9fAjMZKJss28qxvz6\n"
-    "Axu4CaDmRNZpK/pQrXF17yXCXkmEWgvSOEZy6Z9pcbLIVEGckV/iVeq0AOo2pkg9\n"
-    "p4QRIy0tK2diRENLSF2KysFwbY6B26BFeFs3v1sYVRhFW9nLkOrQVporCS0KyZmf\n"
-    "wVD89qSTlnctLcZnIavjKsKUu1nA1iU0yYMdYepKR7lWbnwhdx3ewok=\n"
+    "MIIFijCCA3KgAwIBAgIQdY39i658BwD6qSWn4cetFDANBgkqhkiG9w0BAQwFADBf\n"
+    "MQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQD\n"
+    "Ey1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYw\n"
+    "HhcNMjEwMzIyMDAwMDAwWhcNNDYwMzIxMjM1OTU5WjBfMQswCQYDVQQGEwJHQjEY\n"
+    "MBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1Ymxp\n"
+    "YyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwggIiMA0GCSqGSIb3DQEB\n"
+    "AQUAA4ICDwAwggIKAoICAQCTvtU2UnXYASOgHEdCSe5jtrch/cSV1UgrJnwUUxDa\n"
+    "ef0rty2k1Cz66jLdScK5vQ9IPXtamFSvnl0xdE8H/FAh3aTPaE8bEmNtJZlMKpnz\n"
+    "SDBh+oF8HqcIStw+KxwfGExxqjWMrfhu6DtK2eWUAtaJhBOqbchPM8xQljeSM9xf\n"
+    "iOefVNlI8JhD1mb9nxc4Q8UBUQvX4yMPFF1bFOdLvt30yNoDN9HWOaEhUTCDsG3X\n"
+    "ME6WW5HwcCSrv0WBZEMNvSE6Lzzpng3LILVCJ8zab5vuZDCQOc2TZYEhMbUjUDM3\n"
+    "IuM47fgxMMxF/mL50V0yeUKH32rMVhlATc6qu/m1dkmU8Sf4kaWD5QazYw6A3OAS\n"
+    "VYCmO2a0OYctyPDQ0RTp5A1NDvZdV3LFOxxHVp3i1fuBYYzMTYCQNFu31xR13NgE\n"
+    "SJ/AwSiItOkcyqex8Va3e0lMWeUgFaiEAin6OJRpmkkGj80feRQXEgyDet4fsZfu\n"
+    "+Zd4KKTIRJLpfSYFplhym3kT2BFfrsU4YjRosoYwjviQYZ4ybPUHNs2iTG7sijbt\n"
+    "8uaZFURww3y8nDnAtOFr94MlI1fZEoDlSfB1D++N6xybVCi0ITz8fAr/73trdf+L\n"
+    "HaAZBav6+CuBQug4urv7qv094PPK306Xlynt8xhW6aWWrL3DkJiy4Pmi1KZHQ3xt\n"
+    "zwIDAQABo0IwQDAdBgNVHQ4EFgQUVnNYZJX5khqwEioEYnmhQBWIIUkwDgYDVR0P\n"
+    "AQH/BAQDAgGGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAC9c\n"
+    "mTz8Bl6MlC5w6tIyMY208FHVvArzZJ8HXtXBc2hkeqK5Duj5XYUtqDdFqij0lgVQ\n"
+    "YKlJfp/imTYpE0RHap1VIDzYm/EDMrraQKFz6oOht0SmDpkBm+S8f74TlH7Kph52\n"
+    "gDY9hAaLMyZlbcp+nv4fjFg4exqDsQ+8FxG75gbMY/qB8oFM2gsQa6H61SilzwZA\n"
+    "Fv97fRheORKkU55+MkIQpiGRqRxOF3yEvJ+M0ejf5lG5Nkc/kLnHvALcWxxPDkjB\n"
+    "JYOcCj+esQMzEhonrPcibCTRAUH4WAP+JWgiH5paPHxsnnVI84HxZmduTILA7rpX\n"
+    "DhjvLpr3Etiga+kFpaHpaPi8TD8SHkXoUsCjvxInebnMMTzD9joiFgOgyY9mpFui\n"
+    "TdaBJQbpdqQACj7LzTWb4OE4y2BThihCQRxEV+ioratF4yUQvNs+ZUH7G6aXD+u5\n"
+    "dHn5HrwdVw1Hr8Mvn4dGp+smWg9WY7ViYG4A++MnESLn/pmPNPW56MORcr3Ywx65\n"
+    "LvKRRFHQV80MNNVIIb/bE/FmJUNS0nAiNs2fxBx1IK1jcmMGDw4nztJqDby1ORrp\n"
+    "0XZ60Vzk50lJLVU3aPAaOpg+VBeHVOmmJ1CJeyAvP/+/oYtKR5j/K3tJPsMpRmAY\n"
+    "QqszKbrAKbkTidOIijlBO8n9pu0f9GBj39ItVQGL\n"
     "-----END CERTIFICATE-----\n";
 
 typedef struct {
@@ -429,6 +411,7 @@ typedef struct {
     float arg_perigee_deg;
     float mean_anomaly_deg;
     float mean_motion_rev_day;
+    int64_t epoch_unix;
 } starlink_sample_t;
 
 static app_config_t s_config;
@@ -439,6 +422,7 @@ static bool s_sta_join_enabled;
 static int s_wifi_retry;
 static char s_ip_addr[16] = "0.0.0.0";
 static SemaphoreHandle_t s_satellite_mutex;
+static SemaphoreHandle_t s_starlink_mutex;
 static SemaphoreHandle_t s_http_mutex;
 static SemaphoreHandle_t s_sd_mutex;
 static sdmmc_card_t *s_sd_card;
@@ -1354,13 +1338,60 @@ static void render_satellite_marker(int x, int y, bool is_iss, bool is_tiangong)
     globe_set_pixel(x, y, lv_color_white());
 }
 
-static bool starlink_project_position(const starlink_sample_t *sample, int64_t now_us,
+/* Days since 1970-01-01 for a proleptic-Gregorian civil date (Howard
+ * Hinnant's days_from_civil algorithm) -- used to turn TLE/OMM epochs into
+ * real Unix time so orbits propagate from their actual epoch instead of
+ * from device boot time. */
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? (unsigned)-3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+/* TLE epoch: 2-digit year (57-99 => 1957-1999, 00-56 => 2000-2056) plus a
+ * 1-based fractional day-of-year. */
+static int64_t tle_epoch_to_unix(int year2, double day_of_year)
+{
+    int year = (year2 < 57) ? (2000 + year2) : (1900 + year2);
+    int64_t days_jan1 = days_from_civil(year, 1, 1);
+    double total_days = (double)days_jan1 + (day_of_year - 1.0);
+    return (int64_t)llround(total_days * 86400.0);
+}
+
+/* Celestrak OMM JSON epoch: "YYYY-MM-DDTHH:MM:SS.ffffff", implicitly UTC. */
+static int64_t iso_epoch_to_unix(const char *iso)
+{
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    double s = 0.0;
+    if (!iso || sscanf(iso, "%d-%d-%dT%d:%d:%lf", &y, &mo, &d, &h, &mi, &s) < 6) {
+        return 0;
+    }
+    int64_t days = days_from_civil(y, (unsigned)mo, (unsigned)d);
+    double seconds = (double)days * 86400.0 + h * 3600.0 + mi * 60.0 + s;
+    return (int64_t)llround(seconds);
+}
+
+/* TLEs go stale fast (Starlink stationkeeps and deorbits constantly); past
+ * this many days since epoch the propagated position is no longer
+ * meaningful, so the satellite is treated as invalid rather than plotted
+ * somewhere misleading. */
+#define STARLINK_MAX_EPOCH_AGE_DAYS 21.0
+
+static bool starlink_project_position(const starlink_sample_t *sample, int64_t now_unix,
                                       int *x, int *y)
 {
-    if (!sample || !sample->valid || sample->mean_motion_rev_day <= 0.0f) {
+    if (!sample || !sample->valid || sample->mean_motion_rev_day <= 0.0f ||
+        sample->epoch_unix <= 0) {
         return false;
     }
-    double elapsed_days = now_us / 86400000000.0;
+    double elapsed_days = (double)(now_unix - sample->epoch_unix) / 86400.0;
+    if (fabs(elapsed_days) > STARLINK_MAX_EPOCH_AGE_DAYS) {
+        return false;
+    }
     double mean_anomaly = (sample->mean_anomaly_deg +
                            sample->mean_motion_rev_day * 360.0 * elapsed_days) *
                           M_PI / 180.0;
@@ -1378,30 +1409,65 @@ static bool starlink_project_position(const starlink_sample_t *sample, int64_t n
                             (float)(longitude * 180.0 / M_PI), x, y);
 }
 
+/* SNTP (UDP/123) is blocked on some networks, so time(NULL) can never sync
+ * there and would leave Starlink permanently unable to render (age check
+ * always rejects). N2YO's API already hands back a wall-clock timestamp
+ * with every satellite-position request (over HTTPS, which works even when
+ * NTP doesn't) -- satellite_task anchors that against esp_timer_get_time()
+ * in s_n2yo_epoch_utc/s_n2yo_epoch_us for exactly this purpose (see
+ * update_iss_pass_countdown). Reuse that anchor as a fallback so Starlink
+ * still gets a real clock on those networks. */
+static int64_t starlink_current_unix_time(void)
+{
+    time_t now = time(NULL);
+    if (now > 1700000000) {
+        return (int64_t)now;
+    }
+    if (!s_satellite_mutex || xSemaphoreTake(s_satellite_mutex, 0) != pdTRUE) {
+        return 0;
+    }
+    int64_t epoch_utc = s_n2yo_epoch_utc;
+    int64_t epoch_us = s_n2yo_epoch_us;
+    xSemaphoreGive(s_satellite_mutex);
+    if (epoch_utc <= 0) {
+        return 0;
+    }
+    return epoch_utc + (esp_timer_get_time() - epoch_us) / 1000000;
+}
+
 static void render_starlink_layer(void)
 {
     if (!s_starlink_visible || s_starlink_count == 0) {
         return;
     }
-    int64_t now_us = esp_timer_get_time();
+    if (!s_starlink_mutex || xSemaphoreTake(s_starlink_mutex, 0) != pdTRUE) {
+        return;
+    }
+    int64_t now_unix = starlink_current_unix_time();
+    if (now_unix <= 0) {
+        xSemaphoreGive(s_starlink_mutex);
+        return;
+    }
     static int64_t s_last_diag_us = 0;
+    int64_t now_us = esp_timer_get_time();
     bool diag = (now_us - s_last_diag_us) > 5000000;
     if (diag) {
         s_last_diag_us = now_us;
-        ESP_LOGI(TAG, "STARLINK-DIAG now_us=%lld count=%u", (long long)now_us, s_starlink_count);
+        ESP_LOGI(TAG, "STARLINK-DIAG now_unix=%lld count=%u", (long long)now_unix, s_starlink_count);
     }
     lv_color_t core = lv_color_hex(0xFFE36E);
     lv_color_t halo = lv_color_hex(0x8C3DFF);
     lv_color_t outer = lv_color_hex(0x321A55);
     for (uint16_t i = 0; i < s_starlink_count; ++i) {
-        int x;
-        int y;
-        bool vis = starlink_project_position(&s_starlinks[i], now_us, &x, &y);
+        int x = 0;
+        int y = 0;
+        bool vis = starlink_project_position(&s_starlinks[i], now_unix, &x, &y);
         if (diag && i < 5) {
             const starlink_sample_t *s = &s_starlinks[i];
-            ESP_LOGI(TAG, "  [%u] %s incl=%.3f raan=%.3f argp=%.3f ma=%.3f mm=%.5f -> x=%d y=%d vis=%d",
+            ESP_LOGI(TAG, "  [%u] %s incl=%.3f raan=%.3f argp=%.3f ma=%.3f mm=%.5f age_days=%.2f -> x=%d y=%d vis=%d",
                      i, s->name, s->inclination_deg, s->raan_deg, s->arg_perigee_deg,
-                     s->mean_anomaly_deg, s->mean_motion_rev_day, x, y, vis);
+                     s->mean_anomaly_deg, s->mean_motion_rev_day,
+                     (double)(now_unix - s->epoch_unix) / 86400.0, x, y, vis);
         }
         if (vis) {
             globe_set_pixel(x - 2, y, outer);
@@ -1419,6 +1485,7 @@ static void render_starlink_layer(void)
             globe_set_pixel(x, y, core);
         }
     }
+    xSemaphoreGive(s_starlink_mutex);
 }
 
 static float satellite_speed_mph(const satellite_track_t *track, int current)
@@ -4256,7 +4323,7 @@ static bool geocode_postcode(void)
  * connection/handshake failures here rather than at every call site. A real
  * 404 (resource genuinely doesn't exist) is not retried. */
 static bool http_get_response(const char *url, size_t capacity, const char *certificate,
-                              http_response_t *response)
+                              http_response_t *response, int *out_status)
 {
     for (int attempt = 1; attempt <= HTTP_GET_MAX_ATTEMPTS; ++attempt) {
         if (attempt > 1) {
@@ -4290,6 +4357,9 @@ static bool http_get_response(const char *url, size_t capacity, const char *cert
         if (client) {
             esp_http_client_cleanup(client);
         }
+        if (out_status) {
+            *out_status = status;
+        }
         if (err == ESP_OK && status == 200) {
             xSemaphoreGive(s_http_mutex);
             return true;
@@ -4297,8 +4367,8 @@ static bool http_get_response(const char *url, size_t capacity, const char *cert
         free(body);
         response->data = NULL;
         xSemaphoreGive(s_http_mutex);
-        if (err == ESP_OK && status == 404) {
-            ESP_LOGW(TAG, "HTTP resource not found: HTTP 404 (%s)", url);
+        if (err == ESP_OK && (status == 404 || status == 403)) {
+            ESP_LOGW(TAG, "HTTP request not retried: HTTP %d (%s)", status, url);
             return false;
         }
         ESP_LOGE(TAG, "HTTP request failed (attempt %d/%d): %s, HTTP %d (%s)",
@@ -4310,7 +4380,17 @@ static bool http_get_response(const char *url, size_t capacity, const char *cert
 static char *http_get_body(const char *url, size_t capacity, const char *certificate)
 {
     http_response_t response = {0};
-    if (!http_get_response(url, capacity, certificate, &response)) {
+    if (!http_get_response(url, capacity, certificate, &response, NULL)) {
+        return NULL;
+    }
+    return response.data;
+}
+
+static char *http_get_body_with_status(const char *url, size_t capacity,
+                                       const char *certificate, int *out_status)
+{
+    http_response_t response = {0};
+    if (!http_get_response(url, capacity, certificate, &response, out_status)) {
         return NULL;
     }
     return response.data;
@@ -4320,7 +4400,7 @@ static char *http_get_binary(const char *url, size_t capacity, const char *certi
                              size_t *out_length)
 {
     http_response_t response = {0};
-    if (!http_get_response(url, capacity, certificate, &response)) {
+    if (!http_get_response(url, capacity, certificate, &response, NULL)) {
         return NULL;
     }
     if (out_length) {
@@ -4900,7 +4980,144 @@ static void json_string_value(const char *line, char *out, size_t out_size)
     out[len] = '\0';
 }
 
-static void load_starlink_catalog_from_sd(void)
+/* Extracts the fixed-width [start, start+len) column from a TLE line into a
+ * float, returning 0 if the line is too short. TLE columns are 1-indexed in
+ * the NORAD spec; callers pass the 0-indexed equivalent. */
+static float tle_column_float(const char *line, size_t line_len, size_t start, size_t len)
+{
+    if (line_len < start + len) {
+        return 0.0f;
+    }
+    char buf[16];
+    if (len >= sizeof(buf)) {
+        len = sizeof(buf) - 1;
+    }
+    memcpy(buf, line + start, len);
+    buf[len] = '\0';
+    return strtof(buf, NULL);
+}
+
+/* Parses a Celestrak "FORMAT=tle" catalog (three lines per satellite: name,
+ * then the two numbered TLE lines) directly into s_starlinks, downsampling
+ * the same way the JSON loader below does. Mutates buf in place (splits it
+ * into lines) since every caller already owns a private copy of it, which
+ * avoids a second copy of a multi-megabyte buffer. Returns the number of
+ * satellites found in the full catalog (not just the rendered subset), or
+ * -1 if the starlink mutex couldn't be taken. */
+static int parse_starlink_tle_buffer(char *buf, size_t length)
+{
+    if (!s_starlink_mutex || xSemaphoreTake(s_starlink_mutex, portMAX_DELAY) != pdTRUE) {
+        return -1;
+    }
+    memset(s_starlinks, 0, sizeof(s_starlinks));
+    uint16_t loaded = 0;
+    int catalog_count = 0;
+    const int sample_stride = 40;
+    char name[24] = {0};
+    bool have_name = false;
+    bool have_epoch = false;
+    int64_t pending_epoch_unix = 0;
+
+    size_t line_start = 0;
+    for (size_t i = 0; i <= length; ++i) {
+        if (i != length && buf[i] != '\n') {
+            continue;
+        }
+        size_t line_len = i - line_start;
+        if (line_len > 0 && buf[line_start + line_len - 1] == '\r') {
+            line_len--;
+        }
+        char *line = buf + line_start;
+        line[line_len] = '\0';
+
+        if (line_len >= 2 && line[0] == '1' && line[1] == ' ') {
+            if (line_len >= 32) {
+                float year_f = tle_column_float(line, line_len, 18, 2);
+                float day_f = tle_column_float(line, line_len, 20, 12);
+                pending_epoch_unix = tle_epoch_to_unix((int)year_f, (double)day_f);
+                have_epoch = pending_epoch_unix > 0;
+            } else {
+                have_epoch = false;
+            }
+        } else if (line_len >= 2 && line[0] == '2' && line[1] == ' ') {
+            if (have_name && have_epoch && line_len >= 63) {
+                starlink_sample_t current = {0};
+                strlcpy(current.name, name, sizeof(current.name));
+                current.norad_id = (int32_t)tle_column_float(line, line_len, 2, 5);
+                current.inclination_deg = tle_column_float(line, line_len, 8, 8);
+                current.raan_deg = tle_column_float(line, line_len, 17, 8);
+                current.arg_perigee_deg = tle_column_float(line, line_len, 34, 8);
+                current.mean_anomaly_deg = tle_column_float(line, line_len, 43, 8);
+                current.mean_motion_rev_day = tle_column_float(line, line_len, 52, 11);
+                current.epoch_unix = pending_epoch_unix;
+                if (current.norad_id > 0 && current.mean_motion_rev_day > 0.0f) {
+                    current.valid = true;
+                    if ((catalog_count % sample_stride) == 0 && loaded < STARLINK_MAX_RENDERED) {
+                        s_starlinks[loaded++] = current;
+                    }
+                    catalog_count++;
+                }
+            }
+            have_name = false;
+            have_epoch = false;
+        } else if (line_len > 0) {
+            strlcpy(name, line, sizeof(name));
+            size_t name_len = strlen(name);
+            while (name_len > 0 && name[name_len - 1] == ' ') {
+                name[--name_len] = '\0';
+            }
+            have_name = true;
+        }
+        line_start = i + 1;
+    }
+
+    s_starlink_count = loaded;
+    s_starlink_catalog_count = catalog_count;
+    xSemaphoreGive(s_starlink_mutex);
+    return catalog_count;
+}
+
+static bool load_starlink_tle_from_sd(void)
+{
+    if (!sd_cache_take(pdMS_TO_TICKS(1000))) {
+        return false;
+    }
+    FILE *file = fopen(SD_STARLINK_TLE_PATH, "rb");
+    if (!file) {
+        xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    if (size <= 0) {
+        fclose(file);
+        xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
+    char *buf = heap_caps_malloc((size_t)size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        fclose(file);
+        xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
+    size_t read_len = fread(buf, 1, (size_t)size, file);
+    fclose(file);
+    xSemaphoreGive(s_sd_mutex);
+    buf[read_len] = '\0';
+
+    int catalog_count = parse_starlink_tle_buffer(buf, read_len);
+    free(buf);
+    if (catalog_count <= 0) {
+        ESP_LOGW(TAG, "Starlink TLE on SD did not parse to any satellites");
+        return false;
+    }
+    ESP_LOGI(TAG, "Starlink TLE catalog loaded from SD: %d total, %u rendered",
+             catalog_count, s_starlink_count);
+    return true;
+}
+
+static void load_starlink_json_from_sd(void)
 {
     if (!sd_cache_take(pdMS_TO_TICKS(1000))) {
         return;
@@ -4912,6 +5129,11 @@ static void load_starlink_catalog_from_sd(void)
         return;
     }
 
+    if (!s_starlink_mutex || xSemaphoreTake(s_starlink_mutex, portMAX_DELAY) != pdTRUE) {
+        fclose(file);
+        xSemaphoreGive(s_sd_mutex);
+        return;
+    }
     memset(s_starlinks, 0, sizeof(s_starlinks));
     starlink_sample_t current = {0};
     bool in_object = false;
@@ -4938,6 +5160,10 @@ static void load_starlink_catalog_from_sd(void)
         } else if (strstr(line, "\"norad_id\"")) {
             current.norad_id = (int32_t)lround(json_number_value(line));
             has_norad = current.norad_id > 0;
+        } else if (strstr(line, "\"epoch\"")) {
+            char epoch_str[32];
+            json_string_value(line, epoch_str, sizeof(epoch_str));
+            current.epoch_unix = iso_epoch_to_unix(epoch_str);
         } else if (strstr(line, "\"inclination\"")) {
             current.inclination_deg = (float)json_number_value(line);
         } else if (strstr(line, "\"ra_of_asc_node\"")) {
@@ -4950,7 +5176,7 @@ static void load_starlink_catalog_from_sd(void)
             current.mean_motion_rev_day = (float)json_number_value(line);
             has_motion = current.mean_motion_rev_day > 0.0f;
         } else if (strchr(line, '}')) {
-            if (has_norad && has_motion) {
+            if (has_norad && has_motion && current.epoch_unix > 0) {
                 current.valid = true;
                 if ((catalog_count % sample_stride) == 0 && loaded < STARLINK_MAX_RENDERED) {
                     s_starlinks[loaded++] = current;
@@ -4965,8 +5191,93 @@ static void load_starlink_catalog_from_sd(void)
     xSemaphoreGive(s_sd_mutex);
     s_starlink_count = loaded;
     s_starlink_catalog_count = catalog_count;
+    xSemaphoreGive(s_starlink_mutex);
     ESP_LOGI(TAG, "Starlink catalog loaded: %d total, %u rendered",
              s_starlink_catalog_count, s_starlink_count);
+}
+
+/* Prefers tle_starlink.txt (kept fresh by the on-device Celestrak refresh
+ * task) over the legacy starlink.json seeded by tools/build_sd_catalog.py,
+ * so a device that has been running standalone for a while automatically
+ * uses its own newer data instead of whatever was last written from a PC. */
+static void load_starlink_catalog_from_sd(void)
+{
+    if (load_starlink_tle_from_sd()) {
+        return;
+    }
+    load_starlink_json_from_sd();
+}
+
+/* Celestrak throttles each (group, IP) pair to one real update per 2 hours;
+ * outside that window it returns HTTP 403 with a plain-text "not updated"
+ * message rather than data. That is expected steady-state behavior, not a
+ * failure, so it is treated as "nothing to do" rather than logged as an
+ * error or retried. */
+static bool fetch_starlink_tle(void)
+{
+    int status = 0;
+    char *body = http_get_body_with_status(
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle",
+        STARLINK_TLE_RESPONSE_SIZE, SECTIGO_SPA_ROOT_R46_CA, &status);
+    if (!body) {
+        if (status == 403) {
+            ESP_LOGI(TAG, "Starlink TLE unchanged (Celestrak 2h cache window)");
+        } else {
+            ESP_LOGW(TAG, "Starlink TLE refresh failed (HTTP %d)", status);
+        }
+        return false;
+    }
+
+    size_t length = strlen(body);
+    bool looks_valid = length > 4096 && strstr(body, "\n1 ") && strstr(body, "\n2 ");
+    if (!looks_valid) {
+        ESP_LOGW(TAG, "Starlink TLE response failed sanity check (%u bytes)",
+                 (unsigned)length);
+        free(body);
+        return false;
+    }
+
+    int catalog_count = parse_starlink_tle_buffer(body, length);
+    if (catalog_count <= 0) {
+        ESP_LOGW(TAG, "Starlink TLE response parsed to zero satellites");
+        free(body);
+        return false;
+    }
+
+    if (sd_cache_take(pdMS_TO_TICKS(2000))) {
+        char tmp_path[80];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", SD_STARLINK_TLE_PATH);
+        FILE *file = fopen(tmp_path, "wb");
+        if (file) {
+            fwrite(body, 1, length, file);
+            fclose(file);
+            remove(SD_STARLINK_TLE_PATH);
+            rename(tmp_path, SD_STARLINK_TLE_PATH);
+        } else {
+            ESP_LOGW(TAG, "Could not write Starlink TLE cache to SD");
+        }
+        xSemaphoreGive(s_sd_mutex);
+    }
+    free(body);
+
+    ESP_LOGI(TAG, "Starlink refreshed from Celestrak: %d total, %u rendered",
+             catalog_count, s_starlink_count);
+    lvgl_port_lock(0);
+    style_starlink_toggle();
+    lvgl_port_unlock();
+    return true;
+}
+
+static void starlink_refresh_task(void *argument)
+{
+    (void)argument;
+    vTaskDelay(pdMS_TO_TICKS(STARLINK_REFRESH_INITIAL_DELAY_MS));
+    while (true) {
+        if (s_sta_connected) {
+            fetch_starlink_tle();
+        }
+        vTaskDelay(pdMS_TO_TICKS(STARLINK_REFRESH_INTERVAL_MS));
+    }
 }
 
 static void sd_catalog_scan(void)
@@ -5135,7 +5446,7 @@ static bool fetch_and_cache_flag(const char *country_lower)
     char url[96];
     snprintf(url, sizeof(url), "https://flagcdn.com/w80/%s.png", country_lower);
     size_t length = 0;
-    char *data = http_get_binary(url, IMAGE_FETCH_RESPONSE_SIZE, NULL, &length);
+    char *data = http_get_binary(url, IMAGE_FETCH_RESPONSE_SIZE, GTS_ROOT_R4_CA, &length);
     if (!data) {
         return false;
     }
@@ -5300,7 +5611,7 @@ static bool fetch_satellite_positions(int32_t norad_id, const char *fallback_nam
              norad_id, s_config.latitude_e6 / 1000000.0,
              s_config.longitude_e6 / 1000000.0,
              SATELLITE_POSITION_SECONDS, s_config.n2yo_key);
-    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, N2YO_R13_CA);
+    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, NULL);
     if (!body) {
         return false;
     }
@@ -5399,7 +5710,7 @@ static int fetch_iss_visual_pass(int64_t current_utc, int64_t *pass_start,
              "%.6f/%.6f/0/10/1/&apiKey=%s",
              ISS_NORAD_ID, s_config.latitude_e6 / 1000000.0,
              s_config.longitude_e6 / 1000000.0, s_config.n2yo_key);
-    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, N2YO_R13_CA);
+    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, NULL);
     if (!body) {
         return -1;
     }
@@ -5437,7 +5748,7 @@ static uint8_t fetch_satellites_above(int32_t *ids, char names[][24], uint8_t ma
              "&apiKey=%s",
              s_config.latitude_e6 / 1000000.0,
              s_config.longitude_e6 / 1000000.0, s_config.n2yo_key);
-    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, N2YO_R13_CA);
+    char *body = http_get_body(url, SATELLITE_RESPONSE_SIZE, NULL);
     if (!body) {
         return 0;
     }
@@ -5746,10 +6057,10 @@ static bool fetch_aircraft(aircraft_list_t *list)
     double radius_nm = s_radar_range_miles * 0.868976;
     char url[256];
     snprintf(url, sizeof(url),
-             "https://api.airplanes.live/v2/point/%.6f/%.6f/%.1f",
+             "https://api.adsb.lol/v2/point/%.6f/%.6f/%.1f",
              s_config.latitude_e6 / 1000000.0,
              s_config.longitude_e6 / 1000000.0, radius_nm);
-    char *body = http_get_body(url, AIRCRAFT_RESPONSE_SIZE, AIRPLANES_LIVE_CA);
+    char *body = http_get_body(url, AIRCRAFT_RESPONSE_SIZE, NULL);
     if (!body) {
         return false;
     }
@@ -5773,7 +6084,7 @@ static bool fetch_aircraft(aircraft_list_t *list)
     }
     cJSON_Delete(root);
     free(body);
-    ESP_LOGI(TAG, "Airplanes.live aircraft parsed: %u", list->count);
+    ESP_LOGI(TAG, "adsb.lol aircraft parsed: %u", list->count);
     return list->valid;
 }
 
@@ -6349,6 +6660,8 @@ void app_main(void)
     ESP_LOGI(TAG, "CrowPanel DIS08070H V3.0 validation starting");
     s_satellite_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(s_satellite_mutex ? ESP_OK : ESP_ERR_NO_MEM);
+    s_starlink_mutex = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_starlink_mutex ? ESP_OK : ESP_ERR_NO_MEM);
     s_http_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(s_http_mutex ? ESP_OK : ESP_ERR_NO_MEM);
     s_aircraft_mutex = xSemaphoreCreateMutex();
@@ -6396,6 +6709,8 @@ void app_main(void)
     create_app_task(satellite_task, "satellite_api", SATELLITE_TASK_STACK, 3);
     create_app_task(aircraft_task, "aircraft_api", AIRCRAFT_TASK_STACK, 3);
     create_app_task(flight_info_task, "flight_info", FLIGHT_INFO_TASK_STACK, 2);
+    create_app_task(starlink_refresh_task, "starlink_refresh",
+                    STARLINK_REFRESH_TASK_STACK, 2);
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
