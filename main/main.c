@@ -305,6 +305,7 @@ typedef enum {
     AIRCRAFT_MILITARY,
     AIRCRAFT_POLICE,
     AIRCRAFT_AIR_AMBULANCE,
+    AIRCRAFT_HELICOPTER,
 } aircraft_class_t;
 
 typedef struct {
@@ -980,6 +981,7 @@ static lv_color_t aircraft_color(aircraft_class_t aircraft_class)
         case AIRCRAFT_MILITARY: return lv_color_hex(0x42E66C);
         case AIRCRAFT_POLICE: return lv_color_hex(0x2495FF);
         case AIRCRAFT_AIR_AMBULANCE: return lv_color_hex(0xFF4FA3);
+        case AIRCRAFT_HELICOPTER: return lv_color_hex(0xFF8A3D);
         default: return lv_color_hex(0xFFD166);
     }
 }
@@ -991,6 +993,7 @@ static const char *aircraft_class_name(aircraft_class_t aircraft_class)
         case AIRCRAFT_MILITARY: return "MILITARY";
         case AIRCRAFT_POLICE: return "POLICE";
         case AIRCRAFT_AIR_AMBULANCE: return "AIR AMB";
+        case AIRCRAFT_HELICOPTER: return "HELICOPTER";
         default: return "PRIVATE";
     }
 }
@@ -2007,13 +2010,15 @@ static void show_aircraft_detail(uint8_t aircraft_index)
     }
     snprintf(distance, sizeof(distance), "%.1f MI",
              selected.distance_km * 0.621371);
+    const char *type_display = strcmp(selected.type_code, "NOID") == 0
+        ? "UNKNOWN" : selected.type_code;
     if (theme) {
         snprintf(subtitle, sizeof(subtitle), "%s  /  %s  /  %s",
-                 theme->name, selected.type_code,
+                 theme->name, type_display,
                  aircraft_class_name(selected.aircraft_class));
     } else {
         snprintf(subtitle, sizeof(subtitle), "%s  /  %s",
-                 selected.type_code, aircraft_class_name(selected.aircraft_class));
+                 type_display, aircraft_class_name(selected.aircraft_class));
     }
     strlcpy(s_detail_aircraft_callsign, selected.callsign,
             sizeof(s_detail_aircraft_callsign));
@@ -5954,6 +5959,32 @@ static bool type_is_airliner(const char *type_code, const char *description)
            strstr(description, "ATR ");
 }
 
+static bool category_is_rotorcraft(cJSON *source)
+{
+    cJSON *category = cJSON_GetObjectItemCaseSensitive(source, "category");
+    return cJSON_IsString(category) && strcmp(category->valuestring, "A7") == 0;
+}
+
+static bool type_is_helicopter(const char *type_code)
+{
+    static const char *prefixes[] = {
+        "EC", "AS3", "AS5", "AS6", "AS9",
+        "A109", "A119", "A129", "A139", "A149", "A169", "A189",
+        "B06", "B47", "B407", "B412", "B429", "B505",
+        "H125", "H130", "H135", "H145", "H155", "H160", "H175", "H215", "H225",
+        "R22", "R44", "R66",
+        "S76", "S92", "S61", "S70",
+        "UH1", "UH60", "AH64", "AH1", "CH47",
+        "MD5", "MD6", "MD9", "SW4", "EN28", "G2CA",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        if (identifier_starts_with(type_code, prefixes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void classify_aircraft(cJSON *source, aircraft_t *aircraft)
 {
     if (identifier_is_police(aircraft->callsign) ||
@@ -5969,6 +6000,10 @@ static void classify_aircraft(cJSON *source, aircraft_t *aircraft)
     cJSON *flags = cJSON_GetObjectItemCaseSensitive(source, "dbFlags");
     if (cJSON_IsNumber(flags) && (((int)flags->valuedouble) & 1)) {
         aircraft->aircraft_class = AIRCRAFT_MILITARY;
+        return;
+    }
+    if (category_is_rotorcraft(source) || type_is_helicopter(aircraft->type_code)) {
+        aircraft->aircraft_class = AIRCRAFT_HELICOPTER;
         return;
     }
     char description[64] = {0};
